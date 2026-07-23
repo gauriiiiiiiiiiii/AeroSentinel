@@ -1,0 +1,312 @@
+===============================================================================
+ AEROSENTINEL — PREDICTIVE UAV ROUTING PLATFORM
+===============================================================================
+
+Status: FUNCTIONALLY COMPLETE — 21 tests pass, ruff clean
+Stack:  PyTorch · FastAPI · Streamlit · MLflow · NetworkX · NS-3 (seam) · Docker
+
+===============================================================================
+ 1. ELEVATOR PITCH (30 seconds)
+===============================================================================
+
+One sentence:
+  "AeroSentinel predicts which drone-to-drone wireless links are about to fail
+   and routes packets around them *before* the failure happens — beating routers
+   that only react after a link drops."
+
+Why it exists / problem it solves:
+  UAV swarms fly in volatile RF conditions; links degrade and drop constantly.
+  Traditional routing is REACTIVE — it reroutes only after a link has already
+  failed, so packets in flight are lost. AeroSentinel is PREDICTIVE: a temporal
+  neural net forecasts link failure a few steps ahead, and the router avoids
+  those links proactively.
+
+What it showcases:
+  End-to-end ML systems work — grounded data simulation, a temporal deep model
+  (TCN), honest evaluation methodology, a served model behind an API, and
+  reproducible experiment tracking. It's an "ML that drives a decision" project,
+  not just "train a model and report accuracy."
+
+
+===============================================================================
+ 2. STAR STORY
+===============================================================================
+
+SITUATION
+  UAV mesh networks lose packets because routing reacts to link failures after
+  they occur. I wanted to show that a learned, forward-looking reliability
+  estimate could improve end-to-end delivery over reactive and shortest-path
+  baselines — and to do it with methodology that holds up under scrutiny.
+
+TASK
+  Build the full pipeline solo: generate realistic link telemetry, train a model
+  to predict link failure, feed predictions into a graph router, and prove — with
+  honest metrics — that predictive routing beats the baselines. Also make it
+  reproducible and servable.
+
+ACTION
+  1. Built a physically-grounded simulator: 8 flight scenarios, path-loss RF
+     model, and a latent link-"health" process with drift, so link failure is a
+     THRESHOLD CROSSING on a trajectory (not a coin flip).
+  2. Framed the ML task as binary link-failure prediction within a horizon, with
+     leakage-safe temporal splits and observation-noisy features only.
+  3. Trained a Temporal Convolutional Network (TCN) and benchmarked it against
+     LSTM and logistic-regression baselines on identical splits.
+  4. Wired predictions into a NetworkX router (cost = -log(reliability)) and built
+     an HONEST evaluation that replays ground-truth link states and checks whether
+     each chosen path actually delivers.
+  5. Added statistical rigor (multi-seed confidence intervals, per-scenario
+     breakdown, horizon ablation), a FastAPI serving layer, a Streamlit dashboard
+     with topology visualization, MLflow tracking, Docker Compose, and CI.
+
+RESULT   (UPDATE-WHEN: re-running experiments changes these)
+  - Model quality (8 scenarios, seed 42, leakage-safe test split):
+      TCN  AUC 0.954 · LSTM 0.952 · LogReg 0.933
+    Sequence models beat the snapshot baseline, confirming the label genuinely
+    depends on the link's TRAJECTORY, not just its current level.
+  - Inference latency (batch 32, CPU): TCN p95 6.24 ms, LSTM 1.79 ms,
+    LogReg 0.05 ms — supports the "real-time" claim with a real number.
+  - Predictive routing improves route success over the reactive baseline under
+    volatile conditions (directional result reproduced; exact % depends on
+    scenario mix — run `python -m uav_routing.experiments.rigor`).
+
+
+===============================================================================
+ 3. TECHNICAL DEPTH — ARCHITECTURE & DATA FLOW
+===============================================================================
+
+DATA FLOW:
+  scenarios -> simulator -> feature_pipeline -> TCN (train) -> ModelService
+      |                                                            |
+      +----------------> routing engine <-- predicted reliability -+
+                              |
+                        delivery evaluation -> dashboard / rigor report
+
+Everything downstream depends only on TelemetryRecord, so the grounded simulator
+and a future NS-3 adapter are interchangeable data sources.
+
+MODULE MAP (src/uav_routing/):
+  core/
+    settings.py     Pydantic settings, UAV_-prefixed env vars, lru_cached getter.
+    logging.py      Consistent logging config.
+  simulation/
+    scenarios.py    8 ScenarioConfig entries (source of truth for "8 scenarios"
+                    and observation count). MobilityPattern StrEnum.
+    simulator.py    THE PHYSICS. Mobility + log-distance path loss + latent
+                    health/velocity process; link fails when health < threshold.
+                    Emits noisy rssi/snr/distance telemetry + ground-truth link_up.
+    dataset_builder.py  Concatenate all scenarios into one corpus.
+    ns3_adapter.py  Honest NS-3 SEAM: raises NotImplementedError, documents the
+                    contract (parse NS-3 flow-monitor traces into TelemetryRecord).
+  data/
+    schemas.py      TelemetryRecord (features + ground-truth), SequenceSample.
+    feature_pipeline.py  Windowing, binary label ("fails within horizon"),
+                    temporal_split (split by TIME within scenario -> no leakage).
+                    FEATURE_NAMES = (rssi, snr, distance_m).
+  model/
+    base.py         SequenceClassifier ABC: normalization buffers + predict_proba
+                    shared by all models (no duplication).
+    tcn.py          Dilated CAUSAL conv blocks + residuals -> logit.
+    baselines.py    LogisticRegression (last frame only = snapshot) and LSTM.
+    train.py        train_classifier() trains any model; class-weighted BCE;
+                    logs AUC/Brier/ECE + loss to MLflow. train_tcn() wrapper.
+    metrics.py      roc_auc (rank-sum), brier_score, expected_calibration_error.
+                    (No sklearn/scipy dependency.)
+    dataset.py      Torch Dataset over SequenceSample.
+    service.py      ModelService: load checkpoint once, batch predict failure/
+                    reliability. Used by API and router.
+  routing/
+    engine.py       build_graph (cost = -log(reliability)), route_predictive,
+                    route_success_probability.
+    evaluation.py   HONEST delivery eval: per timestep, build topology, let each
+                    strategy pick a route, check if EVERY hop is actually up.
+                    Strategies: hop_count / reactive / predictive.
+  experiments/
+    runner.py       Train per seed, collect per-(seed,scenario,strategy) delivery.
+    model_comparison.py  Train LogReg/LSTM/TCN on identical splits; report
+                    quality + latency. Subsamples train set for speed.
+    rigor.py        Multi-seed 95% CIs, per-scenario breakdown, relative-gain CI,
+                    horizon ablation.
+    stats.py        confidence_interval (t-distribution, small-sample safe).
+  api/
+    app.py          FastAPI: /health, /predict, /benchmark (latency P50/P95).
+    schemas.py      Pydantic request/response (protected_namespaces=() fix).
+  dashboard/
+    app.py          Streamlit: strategy comparison / topology view / catalog.
+    visualization.py  Build per-timestep snapshot -> Graphviz DOT; highlight
+                    chosen route (bold), predicted-weak (red dashed), down (gray).
+
+TESTS (tests/): feature_pipeline, routing, simulator, models, rigor,
+  visualization, api_integration (full train->save->load->serve roundtrip).
+
+
+===============================================================================
+ 4. KEY DESIGN DECISIONS (the "why", with rejected alternatives)
+===============================================================================
+
+DECISION: Binary link-failure classification (not reliability regression).
+  Why: routing needs "will this link fail soon?"; classification gives AUC +
+  calibration (ECE) and a probability that maps directly to routing cost.
+  Rejected: continuous reliability regression (weaker metrics, closer to a
+  circular identity map given the features).
+
+DECISION: Latent health + VELOCITY, failure = threshold crossing.
+  Why: THIS IS THE CRUX. Early versions made link_up a memoryless draw on the
+  current level — a snapshot logistic regression TIED the TCN (AUC ~0.83 each),
+  because the last frame was a sufficient statistic. Making failure depend on the
+  TRAJECTORY'S SLOPE (a degrading link keeps degrading) means a single frame is
+  no longer enough; a sequence model can estimate the slope and predict the
+  crossing. After this change: TCN/LSTM 0.95 vs LogReg 0.93. This is the honest,
+  defensible reason a temporal model earns its place.
+  Rejected: just cranking observation noise — that hurt ALL models equally and
+  didn't create a temporal advantage (verified empirically: 7dB->tie, 15dB->worse).
+
+DECISION: TCN over LSTM (they tie on quality).
+  Why: TCN has a fixed causal receptive field, trains/parallelizes better over
+  the sequence axis, and stable gradients. Honest framing: "TCN matches LSTM
+  quality with better parallelism," NOT "TCN is more accurate."
+
+DECISION: Honest packet-delivery metric (not product-of-reliabilities).
+  Why: replaying ground-truth link states and checking real delivery is the only
+  number that survives "walk me through how you computed this."
+  Rejected: scoring a path by multiplying assumed reliabilities (circular — it
+  would just reward the model for agreeing with itself).
+
+DECISION: Leakage-safe TEMPORAL splits (not random row split).
+  Why: random splitting leaks future frames of the same link into training.
+  Splitting by timestamp within each scenario guarantees test frames occur
+  strictly after training frames.
+
+DECISION: Features = raw noisy (rssi, snr, distance) only.
+  Why: an earlier "historical_success_rate" feature was a pre-smoothed EMA of the
+  past — it let a snapshot model cheat the temporal work. Removed it so a model
+  must denoise the trajectory itself.
+
+DECISION: Grounded synthetic + NS-3 SEAM (not real NS-3 now).
+  Why: real NS-3 needs WSL/Docker + C++ build, doesn't run natively on Windows,
+  and doesn't fix the actual problem (labels/routing). The seam keeps the claim
+  honest and the door open. BE PRECISE ON RESUME: "physically-motivated simulator
+  with an NS-3 ingestion seam," not "NS-3 integration."
+
+DECISION: Shared SequenceClassifier base class.
+  Why: TCN/LSTM/LogReg share normalization + predict_proba so the trainer,
+  metrics, and serving treat them uniformly — no duplicated plumbing.
+
+
+===============================================================================
+ 5. ANTICIPATED INTERVIEW QUESTIONS
+===============================================================================
+
+Q: Where did the 463K+ observations come from?
+A: A grounded synthetic simulator, not a public dataset. 8 scenarios, each
+   emitting n*(n-1)*timesteps directed link observations; the catalog totals
+   ~875K (test asserts >=463K). I can walk through the RF + latent-health model.
+
+Q: How do you know the model isn't just memorizing / leaking?
+A: Temporal splits (test frames strictly after train), ground-truth link_up is
+   never a feature, and the snapshot baseline provides a floor — if labels were
+   trivially in the features, LogReg would match the TCN (it doesn't now).
+
+Q: Why does the TCN beat the baseline — prove it's the temporal part?
+A: The label is a threshold crossing on a drifting trajectory, so the SLOPE is
+   predictive. A logistic regression sees only the last frame (no slope) and caps
+   ~0.93 AUC; TCN/LSTM reach ~0.95. That gap IS the temporal signal.
+
+Q: How fast is inference (it's "real-time")?
+A: /benchmark measures it: TCN batch-32 CPU p95 ~6 ms, LSTM ~1.8 ms,
+   LogReg ~0.05 ms. Predictions are batched per timestep across all links.
+
+Q: What was the hardest challenge?
+A: The TCN initially TIED a logistic-regression baseline. Rather than hide it, I
+   diagnosed WHY (the failure label was memoryless, so one frame sufficed) and
+   redesigned the simulator's failure dynamics to be trajectory-dependent. That
+   turned a non-result into a defensible one.
+
+Q: Trade-offs — why TCN over LSTM / Transformer?
+A: TCN ~ LSTM on quality here; TCN parallelizes better and has a stable causal
+   receptive field. A Transformer is overkill for 16-step windows and 3 features.
+
+Q: How would this scale to 10x nodes / real deployment?
+A: Prediction is O(edges) per timestep and batched; routing is Dijkstra per
+   demand. For scale: cache windows incrementally, prune by comm-range, and the
+   NS-3 seam lets real traces replace the simulator without touching downstream.
+
+Q: What would you do differently / next?
+A: Run full-corpus (non-subsampled) experiments for final published numbers;
+   verify strict mypy on a machine where it isn't policy-blocked; add animated
+   failure-timeline replay; and try a GNN that uses topology structure directly.
+
+
+===============================================================================
+ 6. TWO EXPLANATIONS
+===============================================================================
+
+NON-TECHNICAL (recruiter):
+  "Drones flying together talk over wireless links that constantly weaken and
+   drop. Most systems only reroute after a link already failed, losing data.
+   I built a system that predicts which links are about to fail and routes around
+   them ahead of time, improving how reliably messages get delivered — and I
+   proved it beats the standard approaches with a fair, reproducible test setup."
+
+TECHNICAL (engineer):
+  "A TCN predicts P(link fails within a horizon) from a window of noisy RF
+   telemetry. The label comes from a simulator where each link has a latent
+   health level with drift and fails on a threshold crossing, so the trajectory's
+   slope is predictive — which is why the TCN beats a snapshot logistic-regression
+   baseline (0.95 vs 0.93 AUC). Predicted reliability becomes a -log cost in a
+   NetworkX graph; a predictive router picks least-cost paths. I evaluate by
+   replaying ground-truth link states and measuring real packet delivery vs
+   reactive and hop-count baselines, with multi-seed confidence intervals. It's
+   served via FastAPI, tracked in MLflow, and reproducible with Docker Compose."
+
+
+===============================================================================
+ 7. SUPPORTING MATERIALS / HOW TO DEMO
+===============================================================================
+
+Run tests:          pytest -q          (21 tests)
+Train + delivery:   UAV_MLFLOW_TRACKING_URI="sqlite:///mlflow.db" \
+                      python -m uav_routing.experiments.runner
+Architecture bench: python -m uav_routing.experiments.model_comparison
+Rigor report:       python -m uav_routing.experiments.rigor
+Serve API:          uvicorn uav_routing.api.app:app --port 8000
+Dashboard:          streamlit run src/uav_routing/dashboard/app.py
+One-command stack:  docker compose up
+Full runbook:       docs/RUNBOOK.md
+
+Headline number to have ready:
+  TCN AUC 0.954; predictive routing beats reactive under volatile conditions.
+  (Regenerate exact routing % with the rigor report before quoting a figure.)
+
+
+===============================================================================
+ 8. HONEST CAVEATS (know these before an interview)
+===============================================================================
+
+- NS-3 is a SEAM, not a live integration. Say so precisely.
+- Exact resume routing figures (e.g. 39.0%->45.6%) are NOT what the repo prints
+  by default; regenerate with the rigor harness and quote the real output.
+- mypy is unverified on this machine (Application Control policy blocks it); CI
+  runs it non-blocking. Verify on another machine before claiming type-clean.
+- Experiments subsample the training set for speed; full-corpus runs pending for
+  final published numbers.
+- Data is synthetic (physically motivated), not real drone traces.
+- Reproducibility is WITHIN-PROCESS. simulator._seed_for mixes in the builtin
+  hash() of the scenario id, which Python salts per interpreter (PYTHONHASHSEED).
+  Same seed -> identical output inside one run (so the determinism test passes),
+  but NOT necessarily across separate runs. Set PYTHONHASHSEED=0 (or swap to a
+  stable hash like zlib.crc32) before quoting run-to-run-identical numbers.
+
+
+===============================================================================
+ 9. CHANGE LOG
+===============================================================================
+2026-07-21  Initial overview created. Project functionally complete: grounded
+            8-scenario simulator, trajectory-driven failure labels, TCN + LSTM +
+            LogReg benchmark (TCN AUC 0.954), honest delivery eval, rigor harness,
+            FastAPI + dashboard + MLflow + Docker + CI. Named "AeroSentinel".
+            21 tests pass, ruff clean.
+2026-07-21  Trimmed README to a concise doc (kept full working instructions);
+            made AEROSENTINEL.txt the complete project reference. Documented the
+            within-process-only reproducibility caveat (builtin hash() salting).
+===============================================================================

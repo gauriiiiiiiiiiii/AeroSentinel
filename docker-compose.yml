@@ -1,0 +1,45 @@
+services:
+  mlflow:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./:/app
+      - mlflow-data:/app/mlflow
+    # File-store backend is rejected by modern MLflow; use a SQLite backend store.
+    command: >
+      sh -c "pip install mlflow &&
+             mlflow server --host 0.0.0.0 --port 5000
+             --backend-store-uri sqlite:////app/mlflow/mlflow.db
+             --default-artifact-root /app/mlflow/artifacts"
+    ports:
+      - "5000:5000"
+
+  api:
+    image: python:3.11-slim
+    working_dir: /app
+    depends_on:
+      - mlflow
+    volumes:
+      - ./:/app
+    environment:
+      UAV_MLFLOW_TRACKING_URI: http://mlflow:5000
+      UAV_MODEL_PATH: /app/artifacts/models/tcn.pt
+    command: sh -c "pip install -e . && uvicorn uav_routing.api.app:app --host 0.0.0.0 --port 8000"
+    ports:
+      - "8000:8000"
+
+  dashboard:
+    image: python:3.11-slim
+    working_dir: /app
+    depends_on:
+      - mlflow
+    volumes:
+      - ./:/app
+    environment:
+      UAV_MLFLOW_TRACKING_URI: http://mlflow:5000
+    command: sh -c "pip install -e . && streamlit run src/uav_routing/dashboard/app.py --server.address=0.0.0.0 --server.port=8501"
+    ports:
+      - "8501:8501"
+
+volumes:
+  mlflow-data:
